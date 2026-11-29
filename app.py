@@ -196,6 +196,11 @@ class StkPushRequestPayload(BaseModel):
     account_number: str = "0420187576902"
 
 
+class MpesaPaymentStatusPayload(BaseModel):
+    order_id: str = Field(..., min_length=1)
+    client_phone: str = Field(..., min_length=7)
+
+
 class BookingFinalizePayload(BaseModel):
     order_id: Optional[str] = None
     checkout_request_id: Optional[str] = None
@@ -469,36 +474,11 @@ def initiate_daraja_stk_push(payload: StkPushRequestPayload):
 
     # If Daraja credentials are not set yet, return clear status so UI can still test smoothly
     if not daraja_credentials_configured():
-        conn.execute(
-            """
-            INSERT INTO orders (
-                id, product_id, product_title, total_price, deposit_paid, balance,
-                client_name, client_phone, client_location, payment_method,
-                checkout_request_id, status, created_at, unread
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'AWAITING_KEYS', ?, 1)
-            """,
-            (
-                order_id,
-                product["id"],
-                product["title"],
-                max_price,
-                float(payload.deposit_amount),
-                balance_due,
-                payload.client_name.strip(),
-                phone_254,
-                payload.client_location.strip(),
-                f"Lipa na M-Pesa Paybill ({shortcode} / Acc: {account_ref})",
-                None,
-                created_at_ms,
-            ),
-        )
-        conn.commit()
         conn.close()
         return {
             "live_stk_sent": False,
-            "order_id": order_id,
             "phone": phone_254,
-            "message": f"Daraja keys not configured in .env yet. Ready for simulated prompt on {phone_254}.",
+            "message": "Daraja credentials are not configured. No M-Pesa payment request was sent.",
         }
 
     if not CALLBACK_BASE_URL.startswith("https://"):
@@ -581,6 +561,24 @@ def initiate_daraja_stk_push(payload: StkPushRequestPayload):
     }
 
 
+@app.post("/api/mpesa/status")
+def get_mpesa_payment_status(payload: MpesaPaymentStatusPayload):
+    phone_254 = normalize_kenya_phone(payload.client_phone)
+    conn = get_db_connection()
+    try:
+        order = conn.execute(
+            "SELECT status, mpesa_receipt, client_phone FROM orders WHERE id = ?",
+            (payload.order_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if not order or not hmac.compare_digest(phone_254, order["client_phone"]):
+        raise HTTPException(status_code=404, detail="Payment request not found.")
+
+    return {"status": order["status"], "receipt": order["mpesa_receipt"]}
+
+
 @app.post("/api/mpesa/callback")
 async def mpesa_callback(request: Request):
     """
@@ -632,6 +630,18 @@ def finalize_booking(payload: BookingFinalizePayload):
     """
     try:
         conn = get_db_connection()
+        if not payload.order_id:
+            conn.close()
+            raise HTTPException(status_code=400, detail="A confirmed M-Pesa payment is required.")
+
+        confirmed_order = conn.execute(
+            "SELECT status FROM orders WHERE id = ?",
+            (payload.order_id,),
+        ).fetchone()
+        if not confirmed_order or confirmed_order["status"] != "PAID":
+            conn.close()
+            raise HTTPException(status_code=409, detail="M-Pesa payment has not been confirmed.")
+
         product = conn.execute("SELECT * FROM products WHERE id = ?", (payload.product_id,)).fetchone()
         if not product:
             conn.close()
@@ -1159,55 +1169,25 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <span id="mpesa-payable-amount" class="text-base font-extrabold text-emerald-700">KES 0</span>
           </div>
           <div class="flex items-center justify-between text-[11px] text-emerald-800">
-            <span>PIN Prompt Phone:</span>
+            <span>Payment request will go to:</span>
             <strong id="paybill-client-phone-label">-</strong>
           </div>
         </div>
 
-        <div class="p-3 rounded-xl bg-slate-100 border border-slate-300">
-          <p class="text-[11px] font-semibold text-slate-500 uppercase mb-1">Business Number (Copy &amp; Paste Below):</p>
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-base font-extrabold tracking-wider text-slate-900 select-all">247247</span>
-            <button type="button" onclick="copyValueToClipboard('247247', 'copy-paybill-text', 'Business Number 247247')"
-                    class="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition flex items-center gap-1.5">
-              <i class="fa-regular fa-copy"></i>
-              <span id="copy-paybill-text">Copy</span>
-            </button>
-          </div>
-        </div>
-
-        <div>
-          <label class="block text-xs font-bold text-slate-700 uppercase mb-1">Enter Business Number *</label>
-          <input type="tel" id="paybill-business-input" oninput="validatePaybillDetails()" placeholder="Paste or type 247247"
-                 class="w-full px-3.5 py-2 rounded-xl border-2 border-slate-300 text-sm font-bold tracking-wider focus:outline-none focus:border-[#43B02A]">
-        </div>
-
-        <div class="p-3 rounded-xl bg-slate-100 border border-slate-300">
-          <p class="text-[11px] font-semibold text-slate-500 uppercase mb-1">Account Number (Copy &amp; Paste Below):</p>
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-base font-extrabold tracking-wider text-slate-900 select-all">0420187576902</span>
-            <button type="button" onclick="copyValueToClipboard('0420187576902', 'copy-account-text', 'Account Number 0420187576902')"
-                    class="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition flex items-center gap-1.5">
-              <i class="fa-regular fa-copy"></i>
-              <span id="copy-account-text">Copy</span>
-            </button>
-          </div>
-        </div>
-
-        <div>
-          <label class="block text-xs font-bold text-slate-700 uppercase mb-1">Enter Account Number *</label>
-          <input type="tel" id="paybill-account-input" oninput="validatePaybillDetails()" placeholder="Paste or type 0420187576902"
-                 class="w-full px-3.5 py-2 rounded-xl border-2 border-slate-300 text-sm font-bold tracking-wider focus:outline-none focus:border-[#43B02A]">
-          <p id="paybill-hint-msg" class="text-[11px] text-slate-500 mt-1">Enter Business No. <strong>247247</strong> and Account No. <strong>0420187576902</strong> to enable <strong>OK</strong>.</p>
-        </div>
+        <p class="text-xs text-slate-600 leading-relaxed">
+          We will send an M-Pesa payment request to this phone. Check that the amount and Paybill details are correct before continuing.
+        </p>
+        <p class="text-xs font-semibold text-slate-700">
+          Paybill 247247 &bull; Account 0420187576902
+        </p>
 
         <div class="flex items-center gap-3 pt-1">
           <button type="button" onclick="backToStep1()" class="px-4 py-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm">
             Back
           </button>
-          <button id="mpesa-ok-btn" disabled onclick="goToMpesaPinStep()"
-                  class="flex-1 py-3 rounded-xl font-bold text-sm transition bg-slate-200 text-slate-400 cursor-not-allowed">
-            OK
+          <button id="mpesa-ok-btn" onclick="sendMpesaPaymentPrompt()"
+                  class="flex-1 py-3 rounded-xl font-bold text-sm transition mpesa-green mpesa-green-hover text-white cursor-pointer">
+            Send M-Pesa Prompt
           </button>
         </div>
       </div>
@@ -1216,30 +1196,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <div id="checkout-step-3" class="hidden p-5 space-y-4">
         <div class="bg-slate-900 text-white p-4 rounded-xl border border-slate-700 space-y-2">
           <div class="flex items-center justify-between">
-            <span class="text-xs font-bold text-[#43B02A] uppercase">M-Pesa PIN Prompt Sent to Phone</span>
+            <span class="text-xs font-bold text-[#43B02A] uppercase">Approve Payment on Your Phone</span>
             <i class="fa-solid fa-mobile-screen-button text-[#43B02A]"></i>
           </div>
           <p id="pin-prompt-status-banner" class="text-[11px] font-semibold text-emerald-400">
-            Prompt active on client device — enter 4-digit M-Pesa PIN below to authorize.
+            Waiting for Safaricom to send the payment request.
           </p>
           <p class="text-xs text-slate-300 leading-relaxed">
-            Prompting <strong id="pin-prompt-phone" class="text-emerald-300">your phone</strong> to pay <strong id="pin-prompt-amount" class="text-white">KES 0</strong> to Paybill <strong class="text-white">247247</strong>, Account <strong class="text-white">0420187576902</strong> for <span id="pin-prompt-item" class="text-emerald-300">Item</span>.
+            Check <strong id="pin-prompt-phone" class="text-emerald-300">your phone</strong> for the M-Pesa prompt to pay <strong id="pin-prompt-amount" class="text-white">KES 0</strong> to Paybill <strong class="text-white">247247</strong>, Account <strong class="text-white">0420187576902</strong> for <span id="pin-prompt-item" class="text-emerald-300">Item</span>. Enter your PIN only in the official M-Pesa prompt on your phone, never on this website.
           </p>
-        </div>
-
-        <div>
-          <label class="block text-xs font-bold text-slate-700 uppercase mb-1 text-center">Enter 4-Digit M-Pesa PIN</label>
-          <input type="password" id="mpesa-pin-input" maxlength="4" inputmode="numeric" oninput="validateMpesaPin()" placeholder="••••"
-                 class="w-48 mx-auto block text-center tracking-[0.6em] px-4 py-3 rounded-xl border-2 border-slate-300 text-xl font-extrabold focus:outline-none focus:border-[#43B02A]">
         </div>
 
         <div class="flex items-center gap-3 pt-2">
           <button type="button" onclick="backToStep2()" class="px-4 py-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm">
             Cancel
           </button>
-          <button id="mpesa-confirm-pin-btn" disabled onclick="completeMpesaPayment()"
+          <button id="mpesa-check-status-btn" disabled onclick="checkMpesaPayment()"
                   class="flex-1 py-3 rounded-xl font-bold text-sm transition bg-slate-200 text-slate-400 cursor-not-allowed">
-            Confirm Payment
+            Check Payment Status
           </button>
         </div>
       </div>
@@ -1556,11 +1530,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       document.getElementById('deposit-error-msg').classList.add('hidden');
       setButtonState('pay-now-btn', false, 'bg-slate-900 hover:bg-emerald-600 text-white cursor-pointer');
 
-      document.getElementById('paybill-business-input').value = '';
-      document.getElementById('paybill-account-input').value = '';
-      document.getElementById('mpesa-pin-input').value = '';
-      setButtonState('mpesa-ok-btn', false, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
-      setButtonState('mpesa-confirm-pin-btn', false, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
+      document.getElementById('mpesa-ok-btn').textContent = 'Send M-Pesa Prompt';
+      setButtonState('mpesa-ok-btn', true, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
+      setButtonState('mpesa-check-status-btn', false, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
+      document.getElementById('pin-prompt-status-banner').textContent = 'Waiting for Safaricom to send the payment request.';
 
       showCheckoutStep(1);
       document.getElementById('checkout-modal').classList.remove('hidden');
@@ -1574,8 +1547,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       const labels = {
         1: 'Step 1 of 3 • Client Details & 30% Deposit',
-        2: 'Step 2 of 3 • Lipa na M-Pesa (Paybill)',
-        3: 'Step 3 of 3 • Authorize M-Pesa PIN',
+        2: 'Step 2 of 3 • Send M-Pesa Prompt',
+        3: 'Step 3 of 3 • Approve on Your Phone',
         4: 'Completed • Official Booking Receipt'
       };
       document.getElementById('checkout-step-label').textContent = labels[stepNum];
@@ -1615,56 +1588,20 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const clientPhone = document.getElementById('client-phone').value.trim();
       document.getElementById('mpesa-payable-amount').textContent = formatKES(deposit);
       document.getElementById('paybill-client-phone-label').textContent = clientPhone;
-      document.getElementById('paybill-business-input').value = '';
-      document.getElementById('paybill-account-input').value = '';
-      document.getElementById('paybill-hint-msg').innerHTML = 'Enter Business No. <strong>247247</strong> and Account No. <strong>0420187576902</strong> to enable <strong>OK</strong>.';
-      setButtonState('mpesa-ok-btn', false, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
+      const requestPending = Boolean(pendingOrderId);
+      document.getElementById('mpesa-ok-btn').textContent = requestPending ? 'Prompt Sent' : 'Send M-Pesa Prompt';
+      setButtonState('mpesa-ok-btn', !requestPending, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
+      setButtonState('mpesa-check-status-btn', requestPending, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
       showCheckoutStep(2);
     }
 
-    function copyValueToClipboard(valueText, labelId, friendlyName) {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(valueText).catch(() => fallbackCopyText(valueText));
-      } else {
-        fallbackCopyText(valueText);
-      }
-      const btnText = document.getElementById(labelId);
-      const prev = btnText.textContent;
-      btnText.textContent = 'Copied!';
-      showToast(`Copied ${friendlyName} — paste it below!`, 'info');
-      setTimeout(() => { btnText.textContent = prev; }, 2000);
-    }
-
-    function fallbackCopyText(text) {
-      const temp = document.createElement('textarea');
-      temp.value = text;
-      document.body.appendChild(temp);
-      temp.select();
-      document.execCommand('copy');
-      document.body.removeChild(temp);
-    }
-
-    function validatePaybillDetails() {
-      const bizVal = document.getElementById('paybill-business-input').value.replace(/\\s+/g, '');
-      const accVal = document.getElementById('paybill-account-input').value.replace(/\\s+/g, '');
-      const isBizMatch = bizVal === PAYBILL_NUMBER;
-      const isAccMatch = accVal === ACCOUNT_NUMBER;
-      const hint = document.getElementById('paybill-hint-msg');
-
-      if (isBizMatch && isAccMatch) {
-        hint.innerHTML = '<span class="text-emerald-700 font-bold"><i class="fa-solid fa-circle-check mr-1"></i> Paybill 247247 &amp; Account 0420187576902 verified. Click OK to prompt phone PIN.</span>';
-      } else if (!isBizMatch && isAccMatch) {
-        hint.innerHTML = 'Account number verified. Please enter Business Number <strong>247247</strong>.';
-      } else if (isBizMatch && !isAccMatch) {
-        hint.innerHTML = 'Business number verified. Please enter Account Number <strong>0420187576902</strong>.';
-      } else {
-        hint.innerHTML = 'Enter Business No. <strong>247247</strong> and Account No. <strong>0420187576902</strong> to enable <strong>OK</strong>.';
-      }
-      setButtonState('mpesa-ok-btn', isBizMatch && isAccMatch, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
-    }
-
-    async function goToMpesaPinStep() {
+    async function sendMpesaPaymentPrompt() {
       if (!activeCheckoutProduct) return;
+      if (pendingOrderId) {
+        showCheckoutStep(3);
+        return;
+      }
+
       const deposit = parseFloat(document.getElementById('client-deposit').value);
       const clientPhone = document.getElementById('client-phone').value.trim();
       const clientName = document.getElementById('client-name').value.trim();
@@ -1675,8 +1612,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       document.getElementById('pin-prompt-item').textContent = activeCheckoutProduct.title;
       document.getElementById('pin-prompt-status-banner').textContent =
         `Sending M-Pesa prompt request to ${clientPhone} (Paybill ${PAYBILL_NUMBER}, Acc ${ACCOUNT_NUMBER})...`;
-      document.getElementById('mpesa-pin-input').value = '';
-      setButtonState('mpesa-confirm-pin-btn', false, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
+      setButtonState('mpesa-check-status-btn', false, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
+      setButtonState('mpesa-ok-btn', false, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
       showCheckoutStep(3);
 
       try {
@@ -1695,58 +1632,78 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         });
         const data = await res.json();
         if (!res.ok) {
-          document.getElementById('pin-prompt-status-banner').textContent = data.detail || 'STK Push notice — enter PIN below.';
-          showToast(data.detail || 'STK Push notice', 'info');
+          document.getElementById('pin-prompt-status-banner').textContent = data.detail || 'Unable to send the M-Pesa prompt.';
+          showToast(data.detail || 'Unable to send the M-Pesa prompt.', 'error');
+        } else if (!data.live_stk_sent) {
+          document.getElementById('pin-prompt-status-banner').textContent =
+            data.message || 'M-Pesa is not configured, so no payment request was sent.';
+          showToast('No M-Pesa prompt was sent. Please contact the business owner.', 'error');
         } else {
-          pendingOrderId = data.order_id || null;
-          document.getElementById('pin-prompt-status-banner').textContent = data.message;
-          showToast(data.message, 'info');
+          pendingOrderId = data.order_id;
+          document.getElementById('mpesa-ok-btn').textContent = 'Prompt Sent';
+          document.getElementById('pin-prompt-status-banner').textContent =
+            data.message || `Payment request sent to ${clientPhone}. Enter your PIN in the prompt on your phone.`;
+          setButtonState('mpesa-check-status-btn', true, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
+          showToast('Payment request sent. Approve it on your phone.', 'info');
         }
-      } catch (err) {
+      } catch (error) {
         document.getElementById('pin-prompt-status-banner').textContent =
-          `Prompt ready for ${clientPhone} — enter your 4-digit M-Pesa PIN below.`;
+          'Could not confirm the prompt request. Check your phone before trying again.';
+        showToast('Unable to confirm whether the M-Pesa prompt was sent.', 'error');
+      } finally {
+        setButtonState('mpesa-ok-btn', !pendingOrderId, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
       }
-
-      setTimeout(() => document.getElementById('mpesa-pin-input').focus(), 100);
     }
 
     function backToStep2() {
       showCheckoutStep(2);
     }
 
-    function validateMpesaPin() {
-      const pin = document.getElementById('mpesa-pin-input').value.trim();
-      const isValidPin = /^\\d{4}$/.test(pin);
-      setButtonState('mpesa-confirm-pin-btn', isValidPin, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
-    }
-
-    async function completeMpesaPayment() {
-      if (!activeCheckoutProduct) return;
-
-      const clientName = document.getElementById('client-name').value.trim();
-      const clientPhone = document.getElementById('client-phone').value.trim();
-      const clientLocation = document.getElementById('client-location').value.trim();
-      const depositPaid = parseFloat(document.getElementById('client-deposit').value);
-
+    async function checkMpesaPayment() {
+      if (!pendingOrderId) return;
+      const statusBanner = document.getElementById('pin-prompt-status-banner');
+      setButtonState('mpesa-check-status-btn', false, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
       try {
-        const res = await fetch('/api/orders/finalize', {
+        const res = await fetch('/api/mpesa/status', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             order_id: pendingOrderId,
-            product_id: activeCheckoutProduct.id,
-            client_name: clientName,
-            client_phone: clientPhone,
-            client_location: clientLocation,
-            deposit_amount: depositPaid
+            client_phone: document.getElementById('client-phone').value.trim()
           })
         });
-        const savedOrder = await res.json();
+        const data = await res.json();
         if (!res.ok) {
-          showToast(savedOrder.detail || 'Could not finalize booking.', 'error');
+          statusBanner.textContent = data.detail || 'Could not check the payment status.';
+          showToast(statusBanner.textContent, 'error');
           return;
         }
 
+        if (data.status !== 'PAID') {
+          statusBanner.textContent = data.status === 'FAILED'
+            ? 'The payment was not completed. No payment has been confirmed.'
+            : 'Payment is still pending. Approve the request on your phone, then check again.';
+          showToast(statusBanner.textContent, data.status === 'FAILED' ? 'error' : 'info');
+          return;
+        }
+
+        const clientName = document.getElementById('client-name').value.trim();
+        const clientPhone = document.getElementById('client-phone').value.trim();
+        const clientLocation = document.getElementById('client-location').value.trim();
+        const depositPaid = parseFloat(document.getElementById('client-deposit').value);
+        const savedOrder = {
+          id: pendingOrderId,
+          productTitle: activeCheckoutProduct.title,
+          totalPrice: activeCheckoutProduct.price,
+          depositPaid,
+          balance: Math.max(0, activeCheckoutProduct.price - depositPaid),
+          clientName,
+          clientPhone,
+          clientLocation,
+          paymentMethod: `Lipa na M-Pesa Paybill (${PAYBILL_NUMBER} / Acc: ${ACCOUNT_NUMBER})`,
+          mpesaReceipt: data.receipt,
+          createdAt: Date.now()
+        };
         lastCompletedOrder = savedOrder;
         await fetchProductsFromServer();
         renderStorefront();
@@ -1770,7 +1727,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         showCheckoutStep(4);
         showToast(`Booking confirmed for ${escapeHtml(savedOrder.productTitle)}!`);
       } catch (err) {
-        showToast('Network error while confirming booking.', 'error');
+        statusBanner.textContent = 'Unable to check payment status. Please try again.';
+        showToast('Network error while checking payment status.', 'error');
+      } finally {
+        setButtonState('mpesa-check-status-btn', true, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
       }
     }
 
