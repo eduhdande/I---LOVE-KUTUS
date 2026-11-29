@@ -9,6 +9,7 @@ Run in VS Code terminal:
 
 import os
 import base64
+import json
 import sqlite3
 import hashlib
 import hmac
@@ -1310,7 +1311,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     const PAYBILL_NUMBER = '247247';
     const ACCOUNT_NUMBER = '0420187576902';
 
-    let products = [];
+    let products = __INITIAL_PRODUCTS__;
     let orders = [];
     let adminPassword = '';
     let isAdminAuthenticated = false;
@@ -1320,8 +1321,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     let uploadedBase64Image = '';
 
     window.addEventListener('DOMContentLoaded', async () => {
-      await fetchProductsFromServer();
       renderStorefront();
+      fetchProductsFromServer().then(renderStorefront);
       setInterval(() => {
         renderStorefront();
         if (isAdminAuthenticated) renderAdminPanel();
@@ -2149,4 +2150,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
 @app.get("/", response_class=HTMLResponse)
 def serve_storefront():
-    return HTMLResponse(content=HTML_TEMPLATE)
+    initial_products = json.dumps(
+        get_products(),
+        separators=(",", ":"),
+    ).replace("<", "\\u003c")
+    return HTMLResponse(content=HTML_TEMPLATE.replace("__INITIAL_PRODUCTS__", initial_products))
