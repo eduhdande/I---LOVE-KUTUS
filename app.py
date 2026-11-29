@@ -53,7 +53,8 @@ DARAJA_BASE_URL = (
     else "https://sandbox.safaricom.co.ke"
 )
 
-DB_FILE = "ilovekutus_live.db"
+DB_FILE = os.getenv("DATABASE_PATH", "ilovekutus_live.db").strip()
+os.makedirs(os.path.dirname(os.path.abspath(DB_FILE)), exist_ok=True)
 
 
 # ==============================================================================
@@ -111,8 +112,11 @@ def init_database() -> None:
             )
         """)
 
+        seeded_row = cursor.execute(
+            "SELECT value FROM admin_settings WHERE key = 'initial_products_seeded'"
+        ).fetchone()
         existing_count = cursor.execute("SELECT COUNT(*) AS cnt FROM products").fetchone()["cnt"]
-        if existing_count == 0:
+        if seeded_row is None and existing_count == 0:
             now_ms = int(datetime.utcnow().timestamp() * 1000)
             seed_items = [
                 (
@@ -149,6 +153,13 @@ def init_database() -> None:
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 seed_items,
+            )
+            cursor.execute(
+                "INSERT INTO admin_settings (key, value) VALUES ('initial_products_seeded', '1')"
+            )
+        elif seeded_row is None:
+            cursor.execute(
+                "INSERT INTO admin_settings (key, value) VALUES ('initial_products_seeded', '1')"
             )
 
         conn.commit()
