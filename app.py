@@ -1146,50 +1146,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <p id="deposit-error-msg" class="hidden text-xs text-rose-600 font-semibold mt-1"></p>
         </div>
 
-        <button id="pay-now-btn" disabled onclick="goToMpesaStep()"
+        <button id="pay-now-btn" disabled onclick="sendMpesaPaymentPrompt()"
                 class="w-full py-3.5 rounded-xl font-bold text-sm transition flex items-center justify-center gap-2 bg-slate-200 text-slate-400 cursor-not-allowed">
           <i class="fa-solid fa-lock"></i>
           <span>Pay Now</span>
         </button>
-      </div>
-
-      <!-- STEP 2 -->
-      <div id="checkout-step-2" class="hidden p-5 space-y-4">
-        <div class="mpesa-green text-white p-4 rounded-xl flex items-center justify-between shadow-sm">
-          <div>
-            <p class="text-[11px] uppercase font-bold tracking-wider opacity-90">Payment Method</p>
-            <h4 class="text-lg font-extrabold tracking-tight">Lipa na M-Pesa</h4>
-          </div>
-          <span class="px-3 py-1 rounded-full bg-white text-emerald-800 text-xs font-extrabold shadow-sm">Paybill</span>
-        </div>
-
-        <div class="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-1">
-          <div class="flex items-center justify-between">
-            <span>Deposit Payable Now:</span>
-            <span id="mpesa-payable-amount" class="text-base font-extrabold text-emerald-700">KES 0</span>
-          </div>
-          <div class="flex items-center justify-between text-[11px] text-emerald-800">
-            <span>Payment request will go to:</span>
-            <strong id="paybill-client-phone-label">-</strong>
-          </div>
-        </div>
-
-        <p class="text-xs text-slate-600 leading-relaxed">
-          We will send an M-Pesa payment request to this phone. Check that the amount and Paybill details are correct before continuing.
-        </p>
-        <p class="text-xs font-semibold text-slate-700">
-          Paybill 247247 &bull; Account 0420187576902
-        </p>
-
-        <div class="flex items-center gap-3 pt-1">
-          <button type="button" onclick="backToStep1()" class="px-4 py-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm">
-            Back
-          </button>
-          <button id="mpesa-ok-btn" onclick="sendMpesaPaymentPrompt()"
-                  class="flex-1 py-3 rounded-xl font-bold text-sm transition mpesa-green mpesa-green-hover text-white cursor-pointer">
-            Send M-Pesa Prompt
-          </button>
-        </div>
       </div>
 
       <!-- STEP 3 -->
@@ -1208,8 +1169,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
 
         <div class="flex items-center gap-3 pt-2">
-          <button type="button" onclick="backToStep2()" class="px-4 py-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm">
-            Cancel
+          <button type="button" onclick="closeModal('checkout-modal')" class="px-4 py-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm">
+            Close
           </button>
           <button id="mpesa-check-status-btn" disabled onclick="checkMpesaPayment()"
                   class="flex-1 py-3 rounded-xl font-bold text-sm transition bg-slate-200 text-slate-400 cursor-not-allowed">
@@ -1529,9 +1490,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       document.getElementById('deposit-error-msg').classList.add('hidden');
       setButtonState('pay-now-btn', false, 'bg-slate-900 hover:bg-emerald-600 text-white cursor-pointer');
-
-      document.getElementById('mpesa-ok-btn').textContent = 'Send M-Pesa Prompt';
-      setButtonState('mpesa-ok-btn', true, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
+      document.getElementById('pay-now-btn').querySelector('span').textContent = 'Pay Now';
       setButtonState('mpesa-check-status-btn', false, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
       document.getElementById('pin-prompt-status-banner').textContent = 'Waiting for Safaricom to send the payment request.';
 
@@ -1541,14 +1500,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     function showCheckoutStep(stepNum) {
       document.getElementById('checkout-step-1').classList.toggle('hidden', stepNum !== 1);
-      document.getElementById('checkout-step-2').classList.toggle('hidden', stepNum !== 2);
       document.getElementById('checkout-step-3').classList.toggle('hidden', stepNum !== 3);
       document.getElementById('checkout-step-4').classList.toggle('hidden', stepNum !== 4);
 
       const labels = {
-        1: 'Step 1 of 3 • Client Details & 30% Deposit',
-        2: 'Step 2 of 3 • Send M-Pesa Prompt',
-        3: 'Step 3 of 3 • Approve on Your Phone',
+        1: 'Step 1 of 2 • Client Details & 30% Deposit',
+        3: 'Step 2 of 2 • Approve on Your Phone',
         4: 'Completed • Official Booking Receipt'
       };
       document.getElementById('checkout-step-label').textContent = labels[stepNum];
@@ -1579,28 +1536,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       setButtonState('pay-now-btn', isValid, 'bg-slate-900 hover:bg-emerald-600 text-white cursor-pointer');
     }
 
-    function backToStep1() {
-      showCheckoutStep(1);
-    }
-
-    function goToMpesaStep() {
-      const deposit = parseFloat(document.getElementById('client-deposit').value);
-      const clientPhone = document.getElementById('client-phone').value.trim();
-      document.getElementById('mpesa-payable-amount').textContent = formatKES(deposit);
-      document.getElementById('paybill-client-phone-label').textContent = clientPhone;
-      const requestPending = Boolean(pendingOrderId);
-      document.getElementById('mpesa-ok-btn').textContent = requestPending ? 'Prompt Sent' : 'Send M-Pesa Prompt';
-      setButtonState('mpesa-ok-btn', !requestPending, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
-      setButtonState('mpesa-check-status-btn', requestPending, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
-      showCheckoutStep(2);
-    }
-
     async function sendMpesaPaymentPrompt() {
       if (!activeCheckoutProduct) return;
       if (pendingOrderId) {
         showCheckoutStep(3);
         return;
       }
+
+      const payButton = document.getElementById('pay-now-btn');
+      payButton.querySelector('span').textContent = 'Sending M-Pesa Prompt...';
+      setButtonState('pay-now-btn', false, 'bg-slate-900 hover:bg-emerald-600 text-white cursor-pointer');
 
       const deposit = parseFloat(document.getElementById('client-deposit').value);
       const clientPhone = document.getElementById('client-phone').value.trim();
@@ -1613,7 +1558,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       document.getElementById('pin-prompt-status-banner').textContent =
         `Sending M-Pesa prompt request to ${clientPhone} (Paybill ${PAYBILL_NUMBER}, Acc ${ACCOUNT_NUMBER})...`;
       setButtonState('mpesa-check-status-btn', false, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
-      setButtonState('mpesa-ok-btn', false, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
       showCheckoutStep(3);
 
       try {
@@ -1637,10 +1581,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         } else if (!data.live_stk_sent) {
           document.getElementById('pin-prompt-status-banner').textContent =
             data.message || 'M-Pesa is not configured, so no payment request was sent.';
-          showToast('No M-Pesa prompt was sent. Please contact the business owner.', 'error');
+          showToast(data.message || 'No M-Pesa prompt was sent. Please contact the business owner.', 'error');
         } else {
           pendingOrderId = data.order_id;
-          document.getElementById('mpesa-ok-btn').textContent = 'Prompt Sent';
+          payButton.querySelector('span').textContent = 'Prompt Sent';
           document.getElementById('pin-prompt-status-banner').textContent =
             data.message || `Payment request sent to ${clientPhone}. Enter your PIN in the prompt on your phone.`;
           setButtonState('mpesa-check-status-btn', true, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
@@ -1650,13 +1594,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         document.getElementById('pin-prompt-status-banner').textContent =
           'Could not confirm the prompt request. Check your phone before trying again.';
         showToast('Unable to confirm whether the M-Pesa prompt was sent.', 'error');
-      } finally {
-        setButtonState('mpesa-ok-btn', !pendingOrderId, 'mpesa-green mpesa-green-hover text-white cursor-pointer');
       }
-    }
-
-    function backToStep2() {
-      showCheckoutStep(2);
     }
 
     async function checkMpesaPayment() {
