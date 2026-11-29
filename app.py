@@ -10,6 +10,8 @@ Run in VS Code terminal:
 import os
 import base64
 import sqlite3
+import hashlib
+import hmac
 from datetime import datetime
 from typing import Optional
 import requests
@@ -102,6 +104,13 @@ def init_database() -> None:
             )
         """)
 
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS admin_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        """)
+
         existing_count = cursor.execute("SELECT COUNT(*) AS cnt FROM products").fetchone()["cnt"]
         if existing_count == 0:
             now_ms = int(datetime.utcnow().timestamp() * 1000)
@@ -185,6 +194,11 @@ class BookingFinalizePayload(BaseModel):
     deposit_amount: float
 
 
+class AdminPasswordChangePayload(BaseModel):
+    current_password: str = Field(..., min_length=1)
+    new_password: str = Field(..., min_length=8)
+
+
 # ==============================================================================
 # SAFARICOM DARAJA HELPERS
 # ==============================================================================
@@ -231,8 +245,49 @@ def fetch_daraja_access_token() -> str:
         raise HTTPException(status_code=502, detail=f"Daraja authentication failed: {exc}") from exc
 
 
+def hash_admin_password(password: str, salt: bytes) -> str:
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 120000)
+    return digest.hex()
+
+
+def get_stored_admin_password() -> str:
+    conn = get_db_connection()
+    try:
+        row = conn.execute(
+            "SELECT value FROM admin_settings WHERE key = 'password_hash'",
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if row is not None:
+        return row["value"]
+
+    salt = os.urandom(16)
+    stored = f"{salt.hex()}:{hash_admin_password(ADMIN_PASSWORD, salt)}"
+    conn = get_db_connection()
+    try:
+        conn.execute(
+            "INSERT INTO admin_settings (key, value) VALUES ('password_hash', ?)",
+            (stored,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return stored
+
+
+def verify_admin_password(password: str) -> bool:
+    stored = get_stored_admin_password()
+    try:
+        salt_hex, expected_hash = stored.split(":", 1)
+        actual_hash = hash_admin_password(password, bytes.fromhex(salt_hex))
+        return hmac.compare_digest(actual_hash, expected_hash)
+    except (ValueError, TypeError):
+        return False
+
+
 def verify_admin_header(x_admin_password: Optional[str]) -> None:
-    if x_admin_password != ADMIN_PASSWORD:
+    if not x_admin_password or not verify_admin_password(x_admin_password):
         raise HTTPException(status_code=401, detail="Unauthorized admin password.")
 
 
@@ -248,6 +303,38 @@ def health_check():
         "daraja_configured": daraja_credentials_configured(),
         "callback_configured": bool(CALLBACK_BASE_URL),
     }
+
+
+@app.post("/api/admin/change-password")
+def change_admin_password(
+    payload: AdminPasswordChangePayload,
+    x_admin_password: Optional[str] = Header(None),
+):
+    verify_admin_header(x_admin_password)
+
+    if not hmac.compare_digest(payload.current_password, x_admin_password):
+        raise HTTPException(status_code=401, detail="Current password is incorrect.")
+
+    if payload.new_password == payload.current_password:
+        raise HTTPException(status_code=400, detail="New password must be different from the current password.")
+
+    salt = os.urandom(16)
+    stored = f"{salt.hex()}:{hash_admin_password(payload.new_password, salt)}"
+    conn = get_db_connection()
+    try:
+        conn.execute(
+            """
+            INSERT INTO admin_settings (key, value)
+            VALUES ('password_hash', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (stored,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {"changed": True}
 
 
 @app.get("/api/products")
@@ -838,6 +925,28 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       </div>
     </div>
 
+    <div class="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm mb-8">
+      <div class="flex items-center gap-2.5 mb-5">
+        <div class="w-9 h-9 rounded-xl bg-rose-600 text-white flex items-center justify-center">
+          <i class="fa-solid fa-key"></i>
+        </div>
+        <div>
+          <h2 class="text-lg font-bold text-slate-900">Change Admin Password</h2>
+          <p class="text-xs text-slate-500">Use at least 8 characters to protect the owner section</p>
+        </div>
+      </div>
+      <form id="admin-password-form" onsubmit="changeAdminPassword(event)" class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <input type="password" id="admin-current-password" required autocomplete="current-password" placeholder="Current password"
+               class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-slate-900">
+        <input type="password" id="admin-new-password" required minlength="8" autocomplete="new-password" placeholder="New password"
+               class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-slate-900">
+        <button type="submit" class="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-sm transition">
+          Update Password
+        </button>
+      </form>
+      <p id="admin-password-change-error" class="hidden text-xs text-rose-600 font-semibold mt-3"></p>
+    </div>
+
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-8">
       <div class="lg:col-span-5">
         <div class="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm sticky top-24">
@@ -1159,9 +1268,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <input type="password" id="admin-password-input" required placeholder="Enter admin password"
                  class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-slate-900">
           <p id="admin-login-error" class="hidden text-xs text-rose-600 font-semibold mt-1.5">Incorrect password. Please try again.</p>
-          <p class="text-[11px] text-slate-400 mt-2 bg-slate-50 p-2 rounded-lg border border-slate-200">
-            Default owner password: <strong class="text-slate-700">12345</strong>
-          </p>
         </div>
 
         <div class="flex items-center gap-2">
@@ -1767,6 +1873,39 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       document.getElementById('admin-lock-icon').className = 'fa-solid fa-lock text-slate-600';
       switchView('storefront');
       showToast('Admin Portal locked.', 'info');
+    }
+
+    async function changeAdminPassword(e) {
+      e.preventDefault();
+      if (!isAdminAuthenticated) return;
+
+      const currentPassword = document.getElementById('admin-current-password').value;
+      const newPassword = document.getElementById('admin-new-password').value;
+      const errorEl = document.getElementById('admin-password-change-error');
+      errorEl.classList.add('hidden');
+
+      const res = await fetch('/api/admin/change-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-admin-password': adminPassword
+        },
+        body: JSON.stringify({
+          current_password: currentPassword,
+          new_password: newPassword
+        })
+      });
+
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({ detail: 'Unable to change password.' }));
+        errorEl.textContent = data.detail || 'Unable to change password.';
+        errorEl.classList.remove('hidden');
+        return;
+      }
+
+      adminPassword = newPassword;
+      document.getElementById('admin-password-form').reset();
+      showToast('Admin password changed successfully.');
     }
 
     function updateAdminDepositPreview() {
